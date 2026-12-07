@@ -1,0 +1,16 @@
+[Unit]
+Description=AutoHost Project Recovery Manager Worker
+After=network-online.target docker.service postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/autohost
+ExecStart=/usr/bin/python3 /opt/autohost/backend/run_worker.py
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

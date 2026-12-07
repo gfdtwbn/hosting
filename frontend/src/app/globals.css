@@ -1,0 +1,140 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+
+  /* FLORA Color Tokens */
+  --color-obsidian: #000000;
+  --color-carbon: #191919;
+  --color-graphite: #303030;
+  --color-slate: #606060;
+  --color-ash: #7b7b7b;
+  --color-fog: #b4b4b4;
+  --color-mist: #bfbfbf;
+  --color-bone: #eeeeee;
+  --color-pitch: #050505;
+
+  /* Typography */
+  --text-caption: 11px;
+  --leading-caption: 1.2;
+  --text-body-sm: 14px;
+  --leading-body-sm: 1.37;
+  --tracking-body-sm: -0.001em;
+  --text-body-lg: 16px;
+  --leading-body-lg: 1.4;
+  --tracking-body-lg: -0.01em;
+  --text-subheading: 20px;
+  --leading-subheading: 1.2;
+  --tracking-subheading: -0.017em;
+  --text-heading-sm: 22px;
+  --leading-heading-sm: 1.15;
+  --tracking-heading-sm: -0.03em;
+  --text-heading: 30px;
+  --leading-heading: 1.1;
+  --text-display: 42px;
+  --leading-display: 1.1;
+  --tracking-display: -0.036em;
+  --text-display-lg: 60px;
+  --leading-display-lg: 1;
+  --tracking-display-lg: -0.025em;
+  --text-display-xl: 80px;
+  --leading-display-xl: 1;
+  --tracking-display-xl: -0.03em;
+
+  /* Radii */
+  --radius-tags: 10px;
+  --radius-buttons: 10px;
+  --radius-cards: 24px;
+  --radius-inputs: 24px;
+  --radius-pills: 9999px;
+}
+
+html {
+  scroll-behavior: smooth;
+  background-color: #000000;
+}
+
+body {
+  background-color: #000000;
+  color: #eeeeee;
+  font-family: var(--font-geist), ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-feature-settings: "blwf", "cv03", "cv04", "cv09", "cv11";
+  overflow-x: hidden;
+}
+
+.font-editorial {
+  font-family: var(--font-redaction), Georgia, serif;
+  font-weight: 400;
+  line-height: 1.1;
+  letter-spacing: -0.036em;
+}
+
+.font-editorial-italic {
+  font-family: var(--font-redaction), Georgia, serif;
+  font-style: italic;
+  font-weight: 400;
+  line-height: 1;
+  letter-spacing: -0.024em;
+}
+
+.font-geist-ui {
+  font-family: var(--font-geist), ui-sans-serif, system-ui, sans-serif;
+  font-feature-settings: "blwf", "cv03", "cv04", "cv09", "cv11";
+}
+
+@keyframes marquee-scroll {
+  0% {
+    transform: translateX(0%);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+.animate-marquee {
+  display: flex;
+  width: max-content;
+  animation: marquee-scroll 38s linear infinite;
+}
+.animate-marquee:hover {
+  animation-play-state: paused;
+}
+
+@keyframes flow-dash {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+.animate-flow-line {
+  stroke-dasharray: 4 8;
+  animation: flow-dash 1.4s linear infinite;
+}
+
+@keyframes ambient-glow {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+  50% {
+    opacity: 0.75;
+    transform: scale(1.06) translate3d(0, -8px, 0);
+  }
+}
+
+.animate-ambient-glow {
+  animation: ambient-glow 9s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-marquee,
+  .animate-flow-line,
+  .animate-ambient-glow {
+    animation: none;
+  }
+}

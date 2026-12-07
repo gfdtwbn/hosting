@@ -1,0 +1,123 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: autohost
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-autohost_change_me}
+      POSTGRES_DB: autohost
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U autohost"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - autohost_control
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - autohost_control
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      AUTOHOST_ENV: production
+      DATABASE_URL: postgresql://autohost:${POSTGRES_PASSWORD:-autohost_change_me}@postgres:5432/autohost
+      REDIS_URL: redis://redis:6379/0
+      AUTOHOST_RUNTIME_MODE: docker
+      AUTOHOST_DATA_DIR: /data
+    volumes:
+      - autohost_data:/data
+      # NOTE: Only the trusted control-plane backend accesses Docker socket to spawn isolated user containers.
+      # User containers NEVER receive /var/run/docker.sock.
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - autohost_control
+      - autohost_isolated
+
+  recovery-worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["python", "backend/run_worker.py"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      AUTOHOST_ENV: production
+      DATABASE_URL: postgresql://autohost:${POSTGRES_PASSWORD:-autohost_change_me}@postgres:5432/autohost
+      REDIS_URL: redis://redis:6379/0
+      AUTOHOST_RUNTIME_MODE: docker
+      AUTOHOST_DATA_DIR: /data
+    volumes:
+      - autohost_data:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - autohost_control
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      AUTOHOST_INTERNAL_API_URL: http://backend:8000
+    depends_on:
+      - backend
+    networks:
+      - autohost_control
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./infra/nginx/conf.d:/etc/nginx/conf.d:ro
+    depends_on:
+      - frontend
+      - backend
+    networks:
+      - autohost_control
+      - autohost_isolated
+
+volumes:
+  postgres_data:
+  redis_data:
+  autohost_data:
+
+networks:
+  autohost_control:
+    driver: bridge
+  autohost_isolated:
+    driver: bridge
+    internal: false
