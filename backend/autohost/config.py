@@ -46,7 +46,11 @@ def _augment_runtime_path() -> None:
     added = []
     for p in candidates:
         s = str(p)
-        if p.is_dir() and s not in seen:
+        try:
+            exists = p.is_dir()
+        except OSError:
+            exists = False
+        if exists and s not in seen:
             added.append(s)
             seen.add(s)
     if added:

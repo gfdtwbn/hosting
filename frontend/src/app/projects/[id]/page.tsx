@@ -1,6 +1,7 @@
 "use client";
 
 import React, { use, useEffect, useState } from "react";
+import { Globe } from "lucide-react";
 import AppShell, { StatusBadge } from "@/components/AppShell";
 import FileManager from "@/components/FileManager";
 import LiveTerminal from "@/components/LiveTerminal";
@@ -26,6 +27,17 @@ export default function ProjectDetailPage({ params }: { params: Promise<{ id: st
   const [cfg, setCfg] = useState<Partial<Project>>({});
   const [domainNote, setDomainNote] = useState("");
   const [cfgMsg, setCfgMsg] = useState("");
+  const [editingTopDomain, setEditingTopDomain] = useState(false);
+  const [topDomainInput, setTopDomainInput] = useState("");
+  const [topDomainMsg, setTopDomainMsg] = useState("");
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const t = new URLSearchParams(window.location.search).get("tab");
+    if (t && ["overview", "terminal", "files", "env", "preview", "deployments", "config"].includes(t)) {
+      setTab(t as typeof tab);
+    }
+  }, []);
 
   const load = async () => {
     const res = await apiFetch<{ project: Project; deployments: Deployment[]; env_vars: EnvItem[] }>(`/api/projects/${id}`);
@@ -33,6 +45,7 @@ export default function ProjectDetailPage({ params }: { params: Promise<{ id: st
     setDeployments(res.deployments);
     setEnvVars(res.env_vars);
     setCfg(res.project);
+    setTopDomainInput(res.project.custom_domain || "");
   };
 
   useEffect(() => {
@@ -113,8 +126,19 @@ export default function ProjectDetailPage({ params }: { params: Promise<{ id: st
             <div className="text-xs text-[#7b7b7b]">
               Port: {project.port || "-"} · Policy: {project.restart_policy} · Restarts: {project.restart_count} · CPU: {project.cpu_percent}% · RAM: {project.memory_mb} MB
             </div>
-            <div className="text-xs text-[#b4b4b4] flex flex-wrap gap-x-4 gap-y-1">
+            <div className="text-xs text-[#b4b4b4] flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-1">
               <span>Domain: <code className="text-[#eeeeee]">{project.custom_domain || `${project.slug}.localhost`}</code></span>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingTopDomain(!editingTopDomain);
+                  setTopDomainMsg("");
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#303030] border border-[#b4b4b4]/50 hover:border-[#eeeeee] text-[11px] text-[#eeeeee] transition-colors"
+              >
+                <Globe className="w-3 h-3" />
+                {editingTopDomain ? "Close" : "Add / Edit Domain"}
+              </button>
               {project.status === "running" && liveHref && (
                 <span>
                   Hosted URL:{" "}
@@ -124,6 +148,37 @@ export default function ProjectDetailPage({ params }: { params: Promise<{ id: st
                 </span>
               )}
             </div>
+            {editingTopDomain && (
+              <div className="pt-2 flex flex-wrap items-center gap-2">
+                <input
+                  value={topDomainInput}
+                  onChange={(e) => setTopDomainInput(e.target.value)}
+                  placeholder="e.g. music.autohost.local or mybrand"
+                  className="px-3 py-1.5 rounded-[10px] bg-[#303030] border border-[#606060] text-xs text-[#eeeeee] placeholder-[#7b7b7b] focus:outline-none focus:border-[#eeeeee] w-64"
+                />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setTopDomainMsg("");
+                    try {
+                      await apiFetch(`/api/projects/${id}`, {
+                        method: "PATCH",
+                        json: { custom_domain: topDomainInput.trim() },
+                      });
+                      setTopDomainMsg("Domain saved & synced!");
+                      setEditingTopDomain(false);
+                      await load();
+                    } catch (e) {
+                      setTopDomainMsg(e instanceof Error ? e.message : "Failed to save domain");
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-full bg-[#eeeeee] hover:bg-[#bfbfbf] text-[#050505] text-xs font-medium"
+                >
+                  Save Domain
+                </button>
+                {topDomainMsg && <span className="text-xs text-[#b4b4b4]">{topDomainMsg}</span>}
+              </div>
+            )}
           </div>
           <div className="flex flex-wrap gap-2">
             <button onClick={() => act("scan")} className="px-3 py-1.5 rounded-full bg-[#303030] border border-[#606060] text-xs text-[#eeeeee]">Re-Scan</button>

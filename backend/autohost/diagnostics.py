@@ -57,6 +57,11 @@ _DIAGNOSTIC_RULES = [
         "Required runtime binary is missing in the current execution environment.",
         "Install the required runtime or run AutoHost in Docker container mode.",
     ),
+    (
+        re.compile(r"Service did not open port (\d+) within timeout", re.I),
+        "Service did not listen on the expected port ({0}) within the startup timeout.",
+        "Ensure your app reads process.env.PORT / os.environ.get('PORT') or check runtime logs for crash/config errors (e.g. missing MONGO_URI or env vars).",
+    ),
 ]
 
 

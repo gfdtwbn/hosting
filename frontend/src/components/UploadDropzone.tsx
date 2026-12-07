@@ -132,7 +132,7 @@ export default function UploadDropzone() {
       try {
         const res = JSON.parse(xhr.responseText);
         if (xhr.status >= 200 && xhr.status < 300) {
-          router.push(`/projects/${res.project.id}`);
+          router.push(`/projects/${res.project.id}?tab=terminal`);
         } else {
           setError(res.error || "Upload failed");
         }
@@ -187,7 +187,7 @@ export default function UploadDropzone() {
         },
       });
       setProgress(100);
-      router.push(`/projects/${res.project.id}`);
+      router.push(`/projects/${res.project.id}?tab=terminal`);
     } catch (err: unknown) {
       setError((err as Error).message || "GitHub import failed");
       setProgress(0);
@@ -204,37 +204,116 @@ export default function UploadDropzone() {
   return (
     <div className="rounded-[24px] border border-[#b4b4b4]/40 bg-[#191919] p-6 space-y-5">
       {/* Source Mode Switcher */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-[#303030] pb-4">
-        <button
-          type="button"
-          onClick={() => {
-            setSourceTab("files");
-            setError("");
-          }}
-          className={`inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs font-medium border transition-colors ${
-            sourceTab === "files"
-              ? "bg-[#eeeeee] text-[#050505] border-[#eeeeee]"
-              : "bg-[#303030] text-[#eeeeee] border-[#606060] hover:border-[#b4b4b4]"
-          }`}
-        >
-          <UploadCloud className="w-3.5 h-3.5" />
-          Upload Files / ZIP
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setSourceTab("github");
-            setError("");
-          }}
-          className={`inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs font-medium border transition-colors ${
-            sourceTab === "github"
-              ? "bg-[#eeeeee] text-[#050505] border-[#eeeeee]"
-              : "bg-[#303030] text-[#eeeeee] border-[#606060] hover:border-[#b4b4b4]"
-          }`}
-        >
-          <GitBranch className="w-3.5 h-3.5" />
-          GitHub Repository Link
-        </button>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#303030] pb-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setSourceTab("files");
+              setError("");
+            }}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs font-medium border transition-colors ${
+              sourceTab === "files"
+                ? "bg-[#eeeeee] text-[#050505] border-[#eeeeee]"
+                : "bg-[#303030] text-[#eeeeee] border-[#606060] hover:border-[#b4b4b4]"
+            }`}
+          >
+            <UploadCloud className="w-3.5 h-3.5" />
+            Upload Files / ZIP
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSourceTab("github");
+              setError("");
+            }}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs font-medium border transition-colors ${
+              sourceTab === "github"
+                ? "bg-[#eeeeee] text-[#050505] border-[#eeeeee]"
+                : "bg-[#303030] text-[#eeeeee] border-[#606060] hover:border-[#b4b4b4]"
+            }`}
+          >
+            <GitBranch className="w-3.5 h-3.5" />
+            GitHub Repository Link
+          </button>
+        </div>
+        <span className="text-[11px] text-[#7b7b7b]">All files &amp; domains sync to MongoDB</span>
+      </div>
+
+      {/* Add Domain right at the top */}
+      <div className="rounded-[16px] border border-[#b4b4b4]/50 bg-[#000000]/75 p-4 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <label className="inline-flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-[#eeeeee] font-semibold">
+            <Globe className="w-3.5 h-3.5" />
+            Add Domain / Subdomain
+          </label>
+          <span className="text-[11px] text-[#7b7b7b]">
+            Serves at <code className="text-[#eeeeee]">/site/&lt;slug&gt;/</code> &amp; custom domain
+          </span>
+        </div>
+        <div className="flex flex-col sm:flex-row gap-2">
+          <input
+            value={domainName}
+            onChange={(e) => setDomainName(e.target.value)}
+            placeholder="e.g. music.autohost.local or myapp (blank = auto-assign)"
+            className="flex-1 px-3.5 py-2.5 rounded-[10px] bg-[#191919] border border-[#606060] text-sm text-[#eeeeee] placeholder-[#7b7b7b] focus:outline-none focus:border-[#eeeeee]"
+          />
+          <button
+            type="button"
+            onClick={() => runDomainCheck(domainName)}
+            disabled={!domainName.trim() || checkingDomain}
+            className="px-4 py-2 rounded-[10px] bg-[#eeeeee] hover:bg-[#bfbfbf] text-xs font-medium text-[#050505] disabled:opacity-50"
+          >
+            {checkingDomain ? "Checking..." : "Check Domain"}
+          </button>
+        </div>
+
+        {!domainName.trim() && (
+          <div className="text-xs text-[#7b7b7b]">
+            Leave blank to auto-host under{" "}
+            <code className="text-[#b4b4b4]">/site/{suggestedSlug}-.../</code> or enter a custom domain above.
+          </div>
+        )}
+
+        {domainCheck && (
+          <div className="text-xs space-y-1.5">
+            {domainCheck.available ? (
+              <div className="flex flex-wrap items-center gap-2 text-emerald-400">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  Available! Will host at <code className="text-[#eeeeee]">{domainCheck.custom_domain}</code>,{" "}
+                  <code className="text-[#eeeeee]">/site/{domainCheck.normalized_slug}/</code> &amp;{" "}
+                  <code className="text-[#eeeeee]">{domainCheck.normalized_slug}.localhost</code>
+                </span>
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-1.5 text-rose-400">
+                  <XCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {domainCheck.reason}
+                    {updateExisting ? " (Will update existing project because Reuse DB is checked.)" : ""}
+                  </span>
+                </div>
+                {domainCheck.suggestions?.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[#b4b4b4]">
+                    <span>Try available:</span>
+                    {domainCheck.suggestions.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        onClick={() => setDomainName(s)}
+                        className="px-2.5 py-0.5 rounded-full bg-[#303030] border border-[#b4b4b4]/40 text-[#eeeeee] hover:border-[#eeeeee]"
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -274,85 +353,6 @@ export default function UploadDropzone() {
           </label>
         </div>
       </div>
-
-      {/* Domain Option directly inside Auto-Detect flow */}
-      {autoDeploy && (
-        <div className="rounded-[16px] border border-[#606060] bg-[#000000]/70 p-4 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <label className="inline-flex items-center gap-1.5 text-[11px] uppercase tracking-wider text-[#b4b4b4]">
-              <Globe className="w-3.5 h-3.5" />
-              Auto-Detect Hosted Domain / Subdomain
-            </label>
-            <span className="text-[11px] text-[#7b7b7b]">
-              Serves automatically at <code className="text-[#eeeeee]">/site/&lt;slug&gt;/</code> &amp; custom domain
-            </span>
-          </div>
-          <div className="flex flex-col sm:flex-row gap-2">
-            <input
-              value={domainName}
-              onChange={(e) => setDomainName(e.target.value)}
-              placeholder="e.g. hosting.myurl or mybrand (blank = auto-assign)"
-              className="flex-1 px-3.5 py-2.5 rounded-[10px] bg-[#191919] border border-[#606060] text-sm text-[#eeeeee] placeholder-[#7b7b7b] focus:outline-none focus:border-[#eeeeee]"
-            />
-            <button
-              type="button"
-              onClick={() => runDomainCheck(domainName)}
-              disabled={!domainName.trim() || checkingDomain}
-              className="px-4 py-2 rounded-[10px] bg-[#303030] border border-[#b4b4b4]/50 text-xs font-medium text-[#eeeeee] hover:bg-[#3f3f3f] disabled:opacity-50"
-            >
-              {checkingDomain ? "Checking..." : "Check Availability"}
-            </button>
-          </div>
-
-          {!domainName.trim() && (
-            <div className="text-xs text-[#7b7b7b]">
-              Leave blank to auto-host under{" "}
-              <code className="text-[#b4b4b4]">/site/{suggestedSlug}-.../</code> or enter a custom name like{" "}
-              <code className="text-[#b4b4b4]">hosting.myurl</code>.
-            </div>
-          )}
-
-          {domainCheck && (
-            <div className="text-xs space-y-1.5">
-              {domainCheck.available ? (
-                <div className="flex flex-wrap items-center gap-2 text-emerald-400">
-                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                  <span>
-                    Available! Will host at <code className="text-[#eeeeee]">{domainCheck.custom_domain}</code>,{" "}
-                    <code className="text-[#eeeeee]">/site/{domainCheck.normalized_slug}/</code> &amp;{" "}
-                    <code className="text-[#eeeeee]">{domainCheck.normalized_slug}.localhost</code>
-                  </span>
-                </div>
-              ) : (
-                <div className="space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-rose-400">
-                    <XCircle className="w-3.5 h-3.5 shrink-0" />
-                    <span>
-                      {domainCheck.reason}
-                      {updateExisting ? " (Will update existing project because Reuse DB is checked.)" : ""}
-                    </span>
-                  </div>
-                  {domainCheck.suggestions?.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5 text-[#b4b4b4]">
-                      <span>Try available:</span>
-                      {domainCheck.suggestions.map((s) => (
-                        <button
-                          key={s}
-                          type="button"
-                          onClick={() => setDomainName(s)}
-                          className="px-2.5 py-0.5 rounded-full bg-[#303030] border border-[#b4b4b4]/40 text-[#eeeeee] hover:border-[#eeeeee]"
-                        >
-                          {s}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
 
       {sourceTab === "github" ? (
         <form

@@ -309,6 +309,7 @@ def dispatch_api(
                 "version": "1.0.0",
                 "database": f"mongodb ({settings.mongo_db_name}) + sqlite" if mongo_store.enabled else ("postgresql" if db.is_postgres else "sqlite"),
                 "mongodb": "connected" if mongo_store.enabled else "disabled",
+                "mongo_error": mongo_store.last_error if not mongo_store.enabled else "",
                 "runtime_engine": "docker" if _use_docker() else "sandbox",
                 "recovery": recovery_manager.status_summary,
                 "available_runtimes": avail,
@@ -630,6 +631,9 @@ def _finalize_project_ingest(
             deploy_result = deploy_project(pid, trigger_type=trigger_type)
 
     _audit(user["id"], audit_action, "project", pid, project_name, client_ip)
+    mongo_store.enqueue_project_files(pid)
+    if mongo_store.enabled:
+        threading.Thread(target=mongo_store.flush_once, daemon=True).start()
     proj = db.fetch_one("SELECT * FROM projects WHERE id = ?", (pid,))
     return APIResponse(202 if deployment_queued else (200 if is_update else 201), {
         "project": _serialize_project(proj, include_metrics=True),
@@ -681,19 +685,24 @@ def _parse_github_url(raw_url: str) -> Tuple[str, str, str, str, str]:
         branch = parts[3]
         if len(parts) > 4:
             subdir = "/".join(parts[4:])
+    elif len(parts) >= 4 and parts[2] == "blob":
+        branch = parts[3]
 
     return owner, repo, branch, subdir, f"https://github.com/{owner}/{repo}.git"
 
 
+_CLONE_SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".next", ".nuxt", ".cache"}
+
+
 def _copy_repo_tree(src_dir: Path, dst_dir: Path) -> Tuple[int, int]:
-    """Copy cloned repo contents into project dir (excluding .git) and enforce size/file limits."""
+    """Copy cloned repo contents into project dir (excluding .git and vendor caches) and enforce limits."""
     total_bytes = 0
     file_count = 0
     max_bytes = settings.max_unzip_bytes
     max_files = settings.max_files_per_project
 
     for root, dirs, fnames in os.walk(src_dir):
-        dirs[:] = [d for d in dirs if d != ".git"]
+        dirs[:] = [d for d in dirs if d not in _CLONE_SKIP_DIRS]
         rel_root = Path(root).relative_to(src_dir)
         for fn in fnames:
             fp = Path(root) / fn
@@ -722,6 +731,7 @@ def _fetch_github_repo(owner: str, repo: str, branch: str, subdir: str, clone_ur
         shutil.rmtree(tmp_root, ignore_errors=True)
     tmp_root.mkdir(parents=True, exist_ok=True)
 
+    git_err = ""
     try:
         git_bin = shutil.which("git")
         cloned = False
@@ -733,32 +743,55 @@ def _fetch_github_repo(owner: str, repo: str, branch: str, subdir: str, clone_ur
             env = {
                 "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
                 "GIT_TERMINAL_PROMPT": "0",
+                "GIT_CONFIG_NOSYSTEM": "1",
                 "HOME": str(tmp_root),
             }
-            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90)
-            if res.returncode == 0:
-                cloned = True
-            elif not branch:
-                err_txt = (res.stderr or res.stdout or "").strip()
-                raise ValueError(f"GitHub clone failed: {err_txt or 'Repository not found or private'}")
-            else:
-                err_txt = (res.stderr or res.stdout or "").strip()
-                raise ValueError(f"GitHub clone failed for branch '{branch}': {err_txt or 'Branch or repository not found'}")
+            try:
+                res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+                if res.returncode == 0:
+                    cloned = True
+                else:
+                    git_err = (res.stderr or res.stdout or "").strip()
+            except Exception as exc:
+                git_err = str(exc)
 
         if not cloned:
-            # Fallback to GitHub zipball API when git binary is unavailable
+            # Fallback to GitHub zipball API when git binary is unavailable or git clone fails
             ref_part = f"/{urllib.parse.quote(branch)}" if branch else ""
-            zip_url = f"https://api.github.com/repos/{owner}/{repo}/zipball{ref_part}"
-            req = urllib.request.Request(zip_url, headers={"User-Agent": "AutoHost/1.0", "Accept": "application/vnd.github+json"})
+            zip_urls = [f"https://api.github.com/repos/{owner}/{repo}/zipball{ref_part}"]
+            if branch:
+                zip_urls.append(f"https://codeload.github.com/{owner}/{repo}/zip/refs/heads/{urllib.parse.quote(branch)}")
+            else:
+                zip_urls.append(f"https://codeload.github.com/{owner}/{repo}/zip/refs/heads/main")
+                zip_urls.append(f"https://codeload.github.com/{owner}/{repo}/zip/refs/heads/master")
+
             arc_path = tmp_root / "repo.zip"
-            try:
-                with urllib.request.urlopen(req, timeout=60) as resp:
-                    data = resp.read(settings.max_upload_bytes + 1)
-                    if len(data) > settings.max_upload_bytes:
-                        raise SecurityError(f"Repository archive exceeds limit ({settings.max_upload_bytes} bytes)")
-                    arc_path.write_bytes(data)
-            except urllib.error.HTTPError as he:
-                raise ValueError(f"GitHub repository download failed (HTTP {he.code}). Ensure repo is public.") from he
+            downloaded = False
+            dl_err = ""
+            for zurl in zip_urls:
+                req = urllib.request.Request(
+                    zurl,
+                    headers={"User-Agent": "AutoHost/1.0", "Accept": "application/vnd.github+json"},
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=60) as resp:
+                        data = resp.read(settings.max_upload_bytes + 1)
+                        if len(data) > settings.max_upload_bytes:
+                            raise SecurityError(f"Repository archive exceeds limit ({settings.max_upload_bytes} bytes)")
+                        arc_path.write_bytes(data)
+                        downloaded = True
+                        break
+                except urllib.error.HTTPError as he:
+                    dl_err = f"HTTP {he.code}"
+                except SecurityError:
+                    raise
+                except Exception as exc:
+                    dl_err = str(exc)
+
+            if not downloaded:
+                detail = git_err or dl_err or "Repository not found or private"
+                raise ValueError(f"GitHub clone failed: {detail}")
+
             extract_dir = tmp_root / "extracted"
             safe_extract_archive(arc_path, extract_dir)
             kids = [p for p in extract_dir.iterdir() if p.is_dir()]

@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
+import subprocess
 import threading
 import time
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from .config import settings
 from .db import db, utc_now
@@ -34,18 +36,92 @@ def _use_docker() -> bool:
     return docker_available()
 
 
+_LOG_PORT_RE = re.compile(
+    r"(?:https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0):|listening on (?:port )?|port[:=\s]+)(\d{2,5})",
+    re.I,
+)
+_CONTROL_PORTS = {3000, 8000, 8001}
+
+
+def _is_port_open(port: int) -> bool:
+    if port <= 0 or port > 65535:
+        return False
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.4)
+        try:
+            return s.connect_ex(("127.0.0.1", port)) == 0
+        except OSError:
+            return False
+
+
 def _wait_for_port(port: int, timeout_sec: float = 20.0) -> bool:
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(0.5)
-            try:
-                if s.connect_ex(("127.0.0.1", port)) == 0:
-                    return True
-            except OSError:
-                pass
+        if _is_port_open(port):
+            return True
         time.sleep(0.25)
     return False
+
+
+def _detect_bound_port(
+    project_id: str,
+    pid: Optional[int],
+    dep_id: str,
+    used_ports: Set[int],
+) -> Optional[int]:
+    """Detect if a started web app bound a hardcoded port instead of $PORT."""
+    candidates: List[int] = []
+
+    if pid:
+        # 1. Try psutil process tree inspection
+        try:
+            import psutil  # type: ignore
+
+            proc = psutil.Process(pid)
+            procs = [proc] + proc.children(recursive=True)
+            for p in procs:
+                try:
+                    for conn in p.net_connections(kind="inet"):
+                        if conn.status == psutil.CONN_LISTEN and conn.laddr:
+                            candidates.append(int(conn.laddr.port))
+                except Exception:
+                    pass
+        except Exception:
+            # 2. Fallback to lsof on macOS / Linux when psutil is unavailable
+            try:
+                lsof_bin = shutil.which("lsof")
+                if lsof_bin:
+                    tree_pids = [str(pid)]
+                    pgrep_bin = shutil.which("pgrep")
+                    if pgrep_bin:
+                        ch = subprocess.run([pgrep_bin, "-P", str(pid)], capture_output=True, text=True, timeout=1)
+                        tree_pids += [x.strip() for x in ch.stdout.splitlines() if x.strip()]
+                    res = subprocess.run(
+                        [lsof_bin, "-nP", "-a", "-p", ",".join(tree_pids), "-iTCP", "-sTCP:LISTEN"],
+                        capture_output=True,
+                        text=True,
+                        timeout=2,
+                    )
+                    for m in re.finditer(r":(\d{2,5})\s+\(LISTEN\)", res.stdout):
+                        candidates.append(int(m.group(1)))
+            except Exception:
+                pass
+
+    # 3. Fallback to recent runtime log lines (e.g. "Running on http://localhost:4000")
+    try:
+        recent = log_hub.query(project_id=project_id, deployment_id=dep_id, limit=25)
+        for row in recent:
+            for m in _LOG_PORT_RE.finditer(row.get("message", "")):
+                candidates.append(int(m.group(1)))
+    except Exception:
+        pass
+
+    for cand in candidates:
+        if cand in _CONTROL_PORTS or cand in used_ports or cand < 1024:
+            continue
+        if _is_port_open(cand):
+            return cand
+    return None
 
 
 def _http_health_probe(port: int) -> bool:
@@ -323,7 +399,37 @@ def _start_runtime(
     # Health check before marking as running!
     preview_url = f"/preview/{proj['slug']}/"
     if is_web:
-        ready = _wait_for_port(port, timeout_sec=min(settings.health_timeout_sec, 20))
+        timeout_sec = min(settings.health_timeout_sec, 20)
+        deadline = time.monotonic() + timeout_sec
+        start_wait = time.monotonic()
+        ready = False
+        last_detect = 0.0
+
+        while time.monotonic() < deadline:
+            if _is_port_open(port):
+                ready = True
+                break
+            info = docker_runtime.inspect_container(container_id) if use_docker else sandbox_runtime.inspect(project_id, pid)
+            if not info.get("running"):
+                break
+            now_mono = time.monotonic()
+            if not use_docker and (now_mono - start_wait) >= 2.0 and (now_mono - last_detect) >= 1.0:
+                last_detect = now_mono
+                adopted = _detect_bound_port(project_id, pid, dep_id, used_ports)
+                if adopted is not None:
+                    log_hub.emit(
+                        project_id,
+                        f"Detected service listening on port {adopted} (app ignored injected PORT={port}); adopting port {adopted} automatically.",
+                        level="INFO",
+                        source="system",
+                        deployment_id=dep_id,
+                    )
+                    port = adopted
+                    db.execute("UPDATE deployments SET port = ? WHERE id = ?", (port, dep_id))
+                    ready = True
+                    break
+            time.sleep(0.3)
+
         if not ready:
             # Check if process died during startup
             info = docker_runtime.inspect_container(container_id) if use_docker else sandbox_runtime.inspect(project_id, pid)
@@ -387,6 +493,8 @@ def _start_runtime(
         source="system",
         deployment_id=dep_id,
     )
+    if mongo_store.enabled:
+        mongo_store.flush_once()
     return {
         "ok": True,
         "deployment_id": dep_id,
