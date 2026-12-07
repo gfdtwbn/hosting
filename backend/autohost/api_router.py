@@ -6,7 +6,11 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -397,9 +401,12 @@ def dispatch_api(
             cnt = db.execute("DELETE FROM upload_history WHERE id = ? AND user_id = ?", (up_del.group(1), user["id"]))
             return APIResponse(200, {"ok": cnt > 0})
 
-        # --- Project Upload & Creation ---
+        # --- Project Upload, GitHub Import & Creation ---
         if method == "POST" and path == "/api/projects/upload":
             return _handle_project_upload(user, files, fields, client_ip)
+
+        if method == "POST" and path == "/api/projects/import-github":
+            return _handle_github_import(user, body, client_ip)
 
         if method == "GET" and path == "/api/projects":
             rows = db.fetch_all("SELECT * FROM projects WHERE user_id = ? ORDER BY updated_at DESC", (user["id"],))
@@ -504,34 +511,21 @@ def dispatch_api(
         return APIResponse(500, {"error": f"Internal server error: {exc}"})
 
 
-def _handle_project_upload(
+def _prepare_project_target(
     user: Dict[str, Any],
-    files: List[Dict[str, Any]],
-    fields: Dict[str, str],
-    client_ip: str,
-) -> APIResponse:
-    if not files:
-        return APIResponse(400, {"error": "No files were uploaded"})
-
-    total_upload_size = sum(len(f["content"]) for f in files)
-    if total_upload_size > settings.max_upload_bytes:
-        return APIResponse(413, {"error": f"Upload size ({total_upload_size} bytes) exceeds limit ({settings.max_upload_bytes} bytes)"})
-
-    raw_domain_name = (fields.get("domain_name") or fields.get("slug") or "").strip()
-    project_name = (fields.get("name") or "").strip()
+    default_name: str,
+    raw_domain_name: str,
+    raw_project_name: str,
+    target_project_id: str,
+    update_existing: bool,
+) -> Tuple[Optional[APIResponse], Dict[str, Any]]:
+    project_name = raw_project_name.strip()
     if not project_name and raw_domain_name:
         parsed_slug, parsed_dom = _parse_domain_input(raw_domain_name)
         project_name = parsed_dom or parsed_slug
     if not project_name:
-        first_name = Path(files[0]["filename"]).name
-        for ext in _ARCHIVE_EXTS:
-            if first_name.lower().endswith(ext):
-                first_name = first_name[: -len(ext)]
-                break
-        project_name = Path(first_name).stem or "autohost-app"
+        project_name = default_name or "autohost-app"
 
-    target_project_id = (fields.get("target_project_id") or "").strip()
-    update_existing = fields.get("update_existing", "true").lower() in ("1", "true", "yes")
     existing_proj = None
     if target_project_id:
         existing_proj = require_project_access(target_project_id, user, allow_admin=True)
@@ -551,12 +545,11 @@ def _handle_project_upload(
     is_update = existing_proj is not None
     pid = existing_proj["id"] if existing_proj else ("prj_" + uuid.uuid4().hex[:12])
 
-    # Optional explicit domain/subdomain name (e.g. "hosting" or "hosting.myurl")
     custom_domain = existing_proj.get("custom_domain", "") if existing_proj else ""
     if raw_domain_name:
         chk = check_domain_availability(raw_domain_name, exclude_project_id=pid if is_update else "")
         if not chk["available"]:
-            return APIResponse(409, {"error": chk["reason"], "suggestions": chk["suggestions"]})
+            return APIResponse(409, {"error": chk["reason"], "suggestions": chk["suggestions"]}), {}
         slug = chk["normalized_slug"]
         custom_domain = chk["custom_domain"]
     else:
@@ -566,20 +559,332 @@ def _handle_project_upload(
 
     pdir = Path(existing_proj["project_dir"]) if existing_proj else (settings.projects_dir / pid)
     pdir.mkdir(parents=True, exist_ok=True)
-    up_id = "upl_" + uuid.uuid4().hex[:12]
     now = utc_now()
 
     if is_update:
         if existing_proj.get("status") == "running":
             stop_project(pid, manual=False)
-        # Reset auto-detected runtime fields so new uploaded files are cleanly re-detected
         db.execute(
             "UPDATE projects SET entry_point = '', install_command = '', build_command = '', start_command = '', updated_at = ? WHERE id = ?",
             (now, pid),
         )
 
+    return None, {
+        "pid": pid,
+        "project_name": project_name,
+        "slug": slug,
+        "custom_domain": custom_domain,
+        "pdir": pdir,
+        "is_update": is_update,
+        "existing_proj": existing_proj,
+        "now": now,
+    }
+
+
+def _finalize_project_ingest(
+    user: Dict[str, Any],
+    ctx: Dict[str, Any],
+    up_id: str,
+    total_bytes: int,
+    raw_domain_name: str,
+    auto_deploy: bool,
+    async_deploy: bool,
+    source_desc: str,
+    audit_action: str,
+    trigger_type: str,
+    client_ip: str,
+) -> APIResponse:
+    pid = ctx["pid"]
+    project_name = ctx["project_name"]
+    slug = ctx["slug"]
+    custom_domain = ctx["custom_domain"]
+    pdir: Path = ctx["pdir"]
+    is_update = ctx["is_update"]
+    existing_proj = ctx["existing_proj"]
+    now = ctx["now"]
+
+    if not is_update:
+        db.execute(
+            "INSERT INTO projects (id, user_id, name, slug, custom_domain, project_dir, storage_bytes, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (pid, user["id"], project_name, slug, custom_domain, str(pdir), total_bytes, now, now),
+        )
+        db.execute("UPDATE upload_history SET project_id = ? WHERE id = ?", (pid, up_id))
+        restored_cnt = _restore_project_db_state(pid, user["id"], project_name, pdir)
+        if restored_cnt:
+            log_hub.emit(pid, f"Restored {restored_cnt} preserved database/env items for '{project_name}'.", level="INFO", source="system")
+    else:
+        if raw_domain_name:
+            db.execute("UPDATE projects SET slug = ?, custom_domain = ? WHERE id = ?", (slug, custom_domain, pid))
+        log_hub.emit(pid, f"Updated existing project '{existing_proj['name']}' from {source_desc} (same DB & env preserved).", level="INFO", source="system")
+
+    analysis = analyze_and_configure_project(pid)
+    deploy_result = None
+    deployment_queued = False
+    if auto_deploy and not (analysis.get("security_scan") or {}).get("blocked"):
+        if async_deploy:
+            deployment_queued = True
+            db.execute("UPDATE projects SET status = 'installing', updated_at = ? WHERE id = ?", (utc_now(), pid))
+            threading.Thread(target=deploy_project, args=(pid, trigger_type), daemon=True, name=f"deploy-{pid}").start()
+        else:
+            deploy_result = deploy_project(pid, trigger_type=trigger_type)
+
+    _audit(user["id"], audit_action, "project", pid, project_name, client_ip)
+    proj = db.fetch_one("SELECT * FROM projects WHERE id = ?", (pid,))
+    return APIResponse(202 if deployment_queued else (200 if is_update else 201), {
+        "project": _serialize_project(proj, include_metrics=True),
+        "analysis": analysis,
+        "deployment": deploy_result,
+        "deployment_queued": deployment_queued,
+        "upload_id": up_id,
+        "updated_existing": is_update,
+    })
+
+
+def _parse_github_url(raw_url: str) -> Tuple[str, str, str, str, str]:
+    """Parse GitHub repo URL/shorthand into (owner, repo, branch, subdir, clone_url)."""
+    s = (raw_url or "").strip()
+    if not s:
+        raise ValueError("GitHub repository URL is required")
+
+    # Handle git@github.com:owner/repo(.git)
+    ssh_m = re.match(r"^git@github\.com:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$", s)
+    if ssh_m:
+        owner, repo = ssh_m.group(1), ssh_m.group(2)
+        return owner, repo, "", "", f"https://github.com/{owner}/{repo}.git"
+
+    # Handle shorthand owner/repo
+    short_m = re.match(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?$", s)
+    if short_m and not s.startswith(("http://", "https://", "github.com/")):
+        owner, repo = short_m.group(1), short_m.group(2)
+        return owner, repo, "", "", f"https://github.com/{owner}/{repo}.git"
+
+    if s.startswith("github.com/"):
+        s = "https://" + s
+
+    parsed = urllib.parse.urlparse(s)
+    if parsed.scheme not in ("http", "https") or parsed.netloc.lower() not in ("github.com", "www.github.com"):
+        raise ValueError("Only https://github.com/owner/repo URLs are supported")
+
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) < 2:
+        raise ValueError("Invalid GitHub repository URL. Expected https://github.com/owner/repo")
+
+    owner = parts[0]
+    repo = parts[1][:-4] if parts[1].endswith(".git") else parts[1]
+    if not re.match(r"^[A-Za-z0-9_.-]+$", owner) or not re.match(r"^[A-Za-z0-9_.-]+$", repo):
+        raise ValueError("Invalid GitHub owner or repository name")
+
+    branch = ""
+    subdir = ""
+    if len(parts) >= 4 and parts[2] == "tree":
+        branch = parts[3]
+        if len(parts) > 4:
+            subdir = "/".join(parts[4:])
+
+    return owner, repo, branch, subdir, f"https://github.com/{owner}/{repo}.git"
+
+
+def _copy_repo_tree(src_dir: Path, dst_dir: Path) -> Tuple[int, int]:
+    """Copy cloned repo contents into project dir (excluding .git) and enforce size/file limits."""
+    total_bytes = 0
+    file_count = 0
+    max_bytes = settings.max_unzip_bytes
+    max_files = settings.max_files_per_project
+
+    for root, dirs, fnames in os.walk(src_dir):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        rel_root = Path(root).relative_to(src_dir)
+        for fn in fnames:
+            fp = Path(root) / fn
+            if fp.is_symlink():
+                continue
+            fsize = fp.stat().st_size
+            file_count += 1
+            total_bytes += fsize
+            if file_count > max_files:
+                raise SecurityError(f"Repository exceeds maximum file limit ({max_files})")
+            if total_bytes > max_bytes:
+                raise SecurityError(f"Repository size exceeds limit ({max_bytes} bytes)")
+            rel_path = str(rel_root / fn) if str(rel_root) != "." else fn
+            target = safe_join(dst_dir, rel_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(fp, target)
+
+    if file_count == 0:
+        raise ValueError("Cloned GitHub repository contains no files")
+    return file_count, total_bytes
+
+
+def _fetch_github_repo(owner: str, repo: str, branch: str, subdir: str, clone_url: str, dest_dir: Path, up_id: str) -> Tuple[int, int]:
+    tmp_root = settings.uploads_dir / f"gh_{up_id}"
+    if tmp_root.exists():
+        shutil.rmtree(tmp_root, ignore_errors=True)
+    tmp_root.mkdir(parents=True, exist_ok=True)
+
     try:
-        # Single archive upload
+        git_bin = shutil.which("git")
+        cloned = False
+        if git_bin:
+            cmd = [git_bin, "clone", "--depth", "1", "--single-branch"]
+            if branch:
+                cmd += ["--branch", branch]
+            cmd += [clone_url, str(tmp_root / "repo")]
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                "GIT_TERMINAL_PROMPT": "0",
+                "HOME": str(tmp_root),
+            }
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90)
+            if res.returncode == 0:
+                cloned = True
+            elif not branch:
+                err_txt = (res.stderr or res.stdout or "").strip()
+                raise ValueError(f"GitHub clone failed: {err_txt or 'Repository not found or private'}")
+            else:
+                err_txt = (res.stderr or res.stdout or "").strip()
+                raise ValueError(f"GitHub clone failed for branch '{branch}': {err_txt or 'Branch or repository not found'}")
+
+        if not cloned:
+            # Fallback to GitHub zipball API when git binary is unavailable
+            ref_part = f"/{urllib.parse.quote(branch)}" if branch else ""
+            zip_url = f"https://api.github.com/repos/{owner}/{repo}/zipball{ref_part}"
+            req = urllib.request.Request(zip_url, headers={"User-Agent": "AutoHost/1.0", "Accept": "application/vnd.github+json"})
+            arc_path = tmp_root / "repo.zip"
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    data = resp.read(settings.max_upload_bytes + 1)
+                    if len(data) > settings.max_upload_bytes:
+                        raise SecurityError(f"Repository archive exceeds limit ({settings.max_upload_bytes} bytes)")
+                    arc_path.write_bytes(data)
+            except urllib.error.HTTPError as he:
+                raise ValueError(f"GitHub repository download failed (HTTP {he.code}). Ensure repo is public.") from he
+            extract_dir = tmp_root / "extracted"
+            safe_extract_archive(arc_path, extract_dir)
+            kids = [p for p in extract_dir.iterdir() if p.is_dir()]
+            repo_root = kids[0] if len(kids) == 1 else extract_dir
+        else:
+            repo_root = tmp_root / "repo"
+
+        src_root = safe_join(repo_root, subdir) if subdir else repo_root
+        if not src_root.is_dir():
+            raise ValueError(f"Subdirectory '{subdir}' not found inside repository")
+        return _copy_repo_tree(src_root, dest_dir)
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+def _handle_github_import(
+    user: Dict[str, Any],
+    body: Dict[str, Any],
+    client_ip: str,
+) -> APIResponse:
+    raw_url = str(body.get("github_url") or body.get("url") or "").strip()
+    owner, repo, url_branch, url_subdir, clone_url = _parse_github_url(raw_url)
+    branch = str(body.get("branch") or url_branch or "").strip()
+    subdir = str(body.get("subdir") or url_subdir or "").strip()
+
+    raw_domain_name = str(body.get("domain_name") or body.get("slug") or "").strip()
+    raw_project_name = str(body.get("name") or "").strip()
+    target_project_id = str(body.get("target_project_id") or "").strip()
+    update_existing = str(body.get("update_existing", "true")).lower() in ("1", "true", "yes")
+
+    err_resp, ctx = _prepare_project_target(
+        user=user,
+        default_name=repo,
+        raw_domain_name=raw_domain_name,
+        raw_project_name=raw_project_name,
+        target_project_id=target_project_id,
+        update_existing=update_existing,
+    )
+    if err_resp is not None:
+        return err_resp
+
+    up_id = "upl_" + uuid.uuid4().hex[:12]
+    label = f"github:{owner}/{repo}" + (f"@{branch}" if branch else "")
+    try:
+        file_count, total_bytes = _fetch_github_repo(
+            owner=owner,
+            repo=repo,
+            branch=branch,
+            subdir=subdir,
+            clone_url=clone_url,
+            dest_dir=ctx["pdir"],
+            up_id=up_id,
+        )
+        db.execute(
+            "INSERT INTO upload_history (id, user_id, project_id, filename, size_bytes, status, created_at) VALUES (?, ?, ?, ?, ?, 'completed', ?)",
+            (up_id, user["id"], ctx["pid"] if ctx["is_update"] else None, label, total_bytes, ctx["now"]),
+        )
+    except (SecurityError, ValueError) as exc:
+        if not ctx["is_update"]:
+            shutil.rmtree(ctx["pdir"], ignore_errors=True)
+        db.execute(
+            "INSERT INTO upload_history (id, user_id, project_id, filename, size_bytes, status, error_message, created_at) VALUES (?, ?, NULL, ?, 0, 'blocked', ?, ?)",
+            (up_id, user["id"], label, str(exc), ctx["now"]),
+        )
+        return APIResponse(400, {"error": str(exc)})
+
+    auto_deploy = str(body.get("auto_deploy", "true")).lower() in ("1", "true", "yes")
+    async_deploy = str(body.get("async_deploy", "true")).lower() in ("1", "true", "yes")
+    return _finalize_project_ingest(
+        user=user,
+        ctx=ctx,
+        up_id=up_id,
+        total_bytes=total_bytes,
+        raw_domain_name=raw_domain_name,
+        auto_deploy=auto_deploy,
+        async_deploy=async_deploy,
+        source_desc=f"{label} ({file_count} files)",
+        audit_action="import_github_project",
+        trigger_type="github",
+        client_ip=client_ip,
+    )
+
+
+def _handle_project_upload(
+    user: Dict[str, Any],
+    files: List[Dict[str, Any]],
+    fields: Dict[str, str],
+    client_ip: str,
+) -> APIResponse:
+    if not files:
+        return APIResponse(400, {"error": "No files were uploaded"})
+
+    total_upload_size = sum(len(f["content"]) for f in files)
+    if total_upload_size > settings.max_upload_bytes:
+        return APIResponse(413, {"error": f"Upload size ({total_upload_size} bytes) exceeds limit ({settings.max_upload_bytes} bytes)"})
+
+    raw_domain_name = (fields.get("domain_name") or fields.get("slug") or "").strip()
+    raw_project_name = (fields.get("name") or "").strip()
+    first_name = Path(files[0]["filename"]).name
+    for ext in _ARCHIVE_EXTS:
+        if first_name.lower().endswith(ext):
+            first_name = first_name[: -len(ext)]
+            break
+    default_name = Path(first_name).stem or "autohost-app"
+
+    target_project_id = (fields.get("target_project_id") or "").strip()
+    update_existing = fields.get("update_existing", "true").lower() in ("1", "true", "yes")
+
+    err_resp, ctx = _prepare_project_target(
+        user=user,
+        default_name=default_name,
+        raw_domain_name=raw_domain_name,
+        raw_project_name=raw_project_name,
+        target_project_id=target_project_id,
+        update_existing=update_existing,
+    )
+    if err_resp is not None:
+        return err_resp
+
+    pid = ctx["pid"]
+    pdir: Path = ctx["pdir"]
+    is_update = ctx["is_update"]
+    now = ctx["now"]
+    up_id = "upl_" + uuid.uuid4().hex[:12]
+
+    try:
         if len(files) == 1 and files[0]["filename"].lower().endswith(_ARCHIVE_EXTS):
             fname = Path(files[0]["filename"]).name
             arc_path = settings.uploads_dir / f"{up_id}_{fname}"
@@ -594,9 +899,8 @@ def _handle_project_upload(
                 (up_id, user["id"], pid if is_update else None, fname, total_upload_size, now),
             )
         else:
-            # Individual files or folder upload (preserving relative paths)
             saved_names = []
-            for idx, f in enumerate(files):
+            for f in files:
                 rel = f.get("rel_path") or f["filename"]
                 target = safe_join(pdir, rel)
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -616,44 +920,21 @@ def _handle_project_upload(
         )
         return APIResponse(400, {"error": str(se)})
 
-    if not is_update:
-        db.execute(
-            "INSERT INTO projects (id, user_id, name, slug, custom_domain, project_dir, storage_bytes, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (pid, user["id"], project_name, slug, custom_domain, str(pdir), extract_info["total_bytes"], now, now),
-        )
-        db.execute("UPDATE upload_history SET project_id = ? WHERE id = ?", (pid, up_id))
-        restored_cnt = _restore_project_db_state(pid, user["id"], project_name, pdir)
-        if restored_cnt:
-            log_hub.emit(pid, f"Restored {restored_cnt} preserved database/env items for '{project_name}'.", level="INFO", source="system")
-    else:
-        if raw_domain_name:
-            db.execute("UPDATE projects SET slug = ?, custom_domain = ? WHERE id = ?", (slug, custom_domain, pid))
-        log_hub.emit(pid, f"Updated existing project '{existing_proj['name']}' with {len(files)} uploaded file(s) (same DB & env preserved).", level="INFO", source="system")
-
-    analysis = analyze_and_configure_project(pid)
     auto_deploy = fields.get("auto_deploy", "false").lower() in ("1", "true", "yes")
     async_deploy = fields.get("async_deploy", "false").lower() in ("1", "true", "yes")
-    deploy_result = None
-    deployment_queued = False
-    if auto_deploy and not (analysis.get("security_scan") or {}).get("blocked"):
-        if async_deploy:
-            deployment_queued = True
-            db.execute("UPDATE projects SET status = 'installing', updated_at = ? WHERE id = ?", (utc_now(), pid))
-            threading.Thread(target=deploy_project, args=(pid, "upload"), daemon=True, name=f"deploy-{pid}").start()
-        else:
-            deploy_result = deploy_project(pid, trigger_type="upload")
-
-    _audit(user["id"], "upload_project", "project", pid, project_name, client_ip)
-    proj = db.fetch_one("SELECT * FROM projects WHERE id = ?", (pid,))
-    return APIResponse(202 if deployment_queued else (200 if is_update else 201), {
-        "project": _serialize_project(proj, include_metrics=True),
-        "analysis": analysis,
-        "deployment": deploy_result,
-        "deployment_queued": deployment_queued,
-        "upload_id": up_id,
-        "updated_existing": is_update,
-    })
+    return _finalize_project_ingest(
+        user=user,
+        ctx=ctx,
+        up_id=up_id,
+        total_bytes=extract_info["total_bytes"],
+        raw_domain_name=raw_domain_name,
+        auto_deploy=auto_deploy,
+        async_deploy=async_deploy,
+        source_desc=f"{len(files)} uploaded file(s)",
+        audit_action="upload_project",
+        trigger_type="upload",
+        client_ip=client_ip,
+    )
 
 
 def _handle_project_route(

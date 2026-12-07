@@ -520,6 +520,14 @@ async function renderUpload(c) {
             <input type="checkbox" id="upUpdateSameDb" checked style="width:auto" /> Reuse same DB & env if same name exists
           </label>
         </div>
+        <div style="margin-bottom:14px;padding:12px;border-radius:12px;border:1px solid var(--border);background:var(--bg)">
+          <label class="stat-label">Import &amp; Run from GitHub URL</label>
+          <div class="row" style="margin-top:6px">
+            <input id="upGithubUrl" placeholder="https://github.com/owner/repo" style="flex:2" />
+            <input id="upGithubBranch" placeholder="branch (optional)" style="flex:1" />
+            <button type="button" class="btn btn-primary btn-sm" onclick="importGithubNow()">Clone &amp; Run</button>
+          </div>
+        </div>
         <div id="dropzone" class="dropzone">
           <div style="font-size:16px;font-weight:600">Drag & Drop ZIP, Files, or Project Folder Here</div>
           <div style="font-size:12.5px;color:var(--text-muted);margin-top:6px">Automatic deep scan, dependency installation & container isolation</div>
@@ -628,6 +636,27 @@ function uploadFilesNow(fileList) {
 }
 function cancelUpload() { if (state.activeUploadXhr) state.activeUploadXhr.abort(); }
 function retryUpload() { if (state.lastUploadFiles) uploadFilesNow(state.lastUploadFiles); }
+
+async function importGithubNow() {
+  const github_url = (document.getElementById('upGithubUrl')?.value || '').trim();
+  if (!github_url) { toast('Paste a GitHub URL first', true); return; }
+  const branch = (document.getElementById('upGithubBranch')?.value || '').trim();
+  const name = document.getElementById('upName')?.value || '';
+  const domain_name = document.getElementById('upDomainName')?.value || '';
+  const target_project_id = document.getElementById('upTargetProj')?.value || '';
+  const auto_deploy = !!document.getElementById('upAutoDeploy')?.checked;
+  const update_existing = !!document.getElementById('upUpdateSameDb')?.checked;
+  toast('Cloning GitHub repo...');
+  try {
+    const data = await api('/api/projects/import-github', {
+      method: 'POST',
+      json: { github_url, branch, name, domain_name, target_project_id, auto_deploy, async_deploy: true, update_existing }
+    });
+    toast(data.deployment_queued ? 'Cloned! Streaming install & build logs...' : 'GitHub repo imported!');
+    if (data.deployment_queued) state.projectTab = 'terminal';
+    nav('project', data.project.id);
+  } catch (err) { toast(err.message, true); }
+}
 
 async function renderProjectDetail(c, pid) {
   const data = await api(`/api/projects/${pid}`);

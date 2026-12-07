@@ -3,7 +3,7 @@
 import React, { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { motion, useMotionValue, useSpring, useTransform } from "framer-motion";
-import { ArrowUp, Globe, Layers, Sparkles, Terminal } from "lucide-react";
+import { ArrowUp, GitBranch, Globe, Layers, Sparkles, Terminal } from "lucide-react";
 
 const QUICK_CHIPS = [
   {
@@ -26,6 +26,13 @@ const QUICK_CHIPS = [
     target: "/upload",
     icon: Layers,
     highlightIdx: 2,
+  },
+  {
+    label: "Paste GitHub Link",
+    prompt: "https://github.com/vercel/next.js",
+    target: "/upload",
+    icon: GitBranch,
+    highlightIdx: 3,
   },
 ];
 
@@ -161,6 +168,11 @@ export default function HeroSection() {
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const q = command.trim();
+    if (q.toLowerCase().includes("github.com/")) {
+      setStatusNote("Opening GitHub repository importer…");
+      router.push(`/upload?github=${encodeURIComponent(q)}`);
+      return;
+    }
     const dest = q.toLowerCase().includes("domain") || q.toLowerCase().includes("site") ? "/hosting" : routeTarget;
     setStatusNote("Opening AutoHost deployment workspace…");
     router.push(dest);
@@ -252,7 +264,7 @@ export default function HeroSection() {
                 onFocus={() => setInputFocused(true)}
                 onBlur={() => setInputFocused(false)}
                 onChange={(e) => setCommand(e.target.value)}
-                placeholder="Drop a ZIP, Python bot, Next.js app, or domain like hosting.myurl…"
+                placeholder="Paste a GitHub repo URL, drop a ZIP, Python bot, Next.js app, or domain…"
                 aria-label="Deployment intent input"
                 className="w-full bg-transparent text-[15px] text-[#eeeeee] placeholder-[#7b7b7b] focus:outline-none"
               />

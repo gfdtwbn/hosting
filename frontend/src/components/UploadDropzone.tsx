@@ -3,7 +3,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { motion } from "framer-motion";
-import { CheckCircle2, FolderUp, Globe, RotateCcw, Sparkles, UploadCloud, XCircle } from "lucide-react";
+import { CheckCircle2, FolderUp, GitBranch, Globe, Play, RotateCcw, Sparkles, UploadCloud, XCircle } from "lucide-react";
 import { API_BASE, apiFetch, formatBytes, getToken } from "@/lib/api";
 
 interface DomainCheckResult {
@@ -22,8 +22,11 @@ export default function UploadDropzone() {
   const lastFilesRef = useRef<FileList | null>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const [sourceTab, setSourceTab] = useState<"files" | "github">("files");
   const [dragging, setDragging] = useState(false);
   const [name, setName] = useState("");
+  const [githubUrl, setGithubUrl] = useState("");
+  const [githubBranch, setGithubBranch] = useState("");
   const [domainName, setDomainName] = useState("");
   const [domainCheck, setDomainCheck] = useState<DomainCheckResult | null>(null);
   const [checkingDomain, setCheckingDomain] = useState(false);
@@ -33,7 +36,18 @@ export default function UploadDropzone() {
   const [speed, setSpeed] = useState("0 MB/s");
   const [status, setStatus] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [cloning, setCloning] = useState(false);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const gh = params.get("github");
+    if (gh) {
+      setSourceTab("github");
+      setGithubUrl(gh);
+    }
+  }, []);
 
   const runDomainCheck = async (val: string) => {
     const trimmed = val.trim();
@@ -137,6 +151,51 @@ export default function UploadDropzone() {
     xhr.send(fd);
   };
 
+  const handleGithubImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const url = githubUrl.trim();
+    if (!url) {
+      setError("Please paste a GitHub repository URL.");
+      return;
+    }
+    setError("");
+
+    const trimmedDom = autoDeploy ? domainName.trim() : "";
+    if (trimmedDom) {
+      const chk = await runDomainCheck(trimmedDom);
+      if (chk && !chk.available && !updateExisting) {
+        setError(chk.reason || "Selected domain name is already in use.");
+        return;
+      }
+    }
+
+    setCloning(true);
+    setProgress(45);
+    setSpeed("GitHub");
+    setStatus("Cloning repository, auto-detecting runtime & starting deployment...");
+    try {
+      const res = await apiFetch<{ project: { id: string } }>("/api/projects/import-github", {
+        method: "POST",
+        json: {
+          github_url: url,
+          branch: githubBranch.trim(),
+          name: name.trim(),
+          domain_name: trimmedDom,
+          auto_deploy: autoDeploy,
+          async_deploy: true,
+          update_existing: updateExisting,
+        },
+      });
+      setProgress(100);
+      router.push(`/projects/${res.project.id}`);
+    } catch (err: unknown) {
+      setError((err as Error).message || "GitHub import failed");
+      setProgress(0);
+    } finally {
+      setCloning(false);
+    }
+  };
+
   const suggestedSlug = (name || "my-app")
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
@@ -144,6 +203,40 @@ export default function UploadDropzone() {
 
   return (
     <div className="rounded-[24px] border border-[#b4b4b4]/40 bg-[#191919] p-6 space-y-5">
+      {/* Source Mode Switcher */}
+      <div className="flex flex-wrap items-center gap-2 border-b border-[#303030] pb-4">
+        <button
+          type="button"
+          onClick={() => {
+            setSourceTab("files");
+            setError("");
+          }}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs font-medium border transition-colors ${
+            sourceTab === "files"
+              ? "bg-[#eeeeee] text-[#050505] border-[#eeeeee]"
+              : "bg-[#303030] text-[#eeeeee] border-[#606060] hover:border-[#b4b4b4]"
+          }`}
+        >
+          <UploadCloud className="w-3.5 h-3.5" />
+          Upload Files / ZIP
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setSourceTab("github");
+            setError("");
+          }}
+          className={`inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs font-medium border transition-colors ${
+            sourceTab === "github"
+              ? "bg-[#eeeeee] text-[#050505] border-[#eeeeee]"
+              : "bg-[#303030] text-[#eeeeee] border-[#606060] hover:border-[#b4b4b4]"
+          }`}
+        >
+          <GitBranch className="w-3.5 h-3.5" />
+          GitHub Repository Link
+        </button>
+      </div>
+
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div>
           <label className="block text-[11px] uppercase tracking-wider text-[#7b7b7b] mb-1.5">
@@ -152,7 +245,7 @@ export default function UploadDropzone() {
           <input
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="my-python-or-node-app"
+            placeholder={sourceTab === "github" ? "Auto-detected from repo name" : "my-python-or-node-app"}
             className="w-full px-3.5 py-2.5 rounded-[10px] bg-[#303030] border border-[#606060] text-sm text-[#eeeeee] placeholder-[#7b7b7b] focus:outline-none focus:border-[#eeeeee]"
           />
         </div>
@@ -261,57 +354,117 @@ export default function UploadDropzone() {
         </div>
       )}
 
-      <motion.div
-        whileHover={{ scale: 1.003 }}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragging(true);
-        }}
-        onDragLeave={() => setDragging(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setDragging(false);
-          if (e.dataTransfer.files.length) startUpload(e.dataTransfer.files);
-        }}
-        className={`rounded-[24px] border border-dashed p-10 text-center transition ${
-          dragging ? "border-[#eeeeee] bg-[#303030]" : "border-[#b4b4b4]/60 bg-[#000000]/50"
-        }`}
-      >
-        <UploadCloud className="w-10 h-10 mx-auto text-[#eeeeee] mb-3" />
-        <p className="text-base font-semibold text-[#eeeeee]">
-          Drag &amp; drop ZIP, TAR.GZ, single files, or complete folders
-        </p>
-        <p className="text-xs text-[#7b7b7b] mt-1">
-          Supports Python, Node.js, Next.js, React, Vite, Express, Flask, FastAPI, Django, PHP, Go, Ruby, Java &amp; Static HTML
-        </p>
-        <div className="flex justify-center gap-3 mt-5">
-          <button
-            type="button"
-            onClick={() => fileRef.current?.click()}
-            className="px-4 py-2 rounded-full bg-[#eeeeee] hover:bg-[#ffffff] text-sm font-medium text-[#050505]"
-          >
-            Browse Files / Archive
-          </button>
-          <button
-            type="button"
-            onClick={() => folderRef.current?.click()}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#303030] hover:bg-[#3f3f3f] border border-[#b4b4b4]/40 text-sm text-[#eeeeee]"
-          >
-            <FolderUp className="w-4 h-4" /> Upload Folder
-          </button>
-        </div>
-        <input ref={fileRef} type="file" multiple className="hidden" onChange={(e) => e.target.files && startUpload(e.target.files)} />
-        <input
-          ref={folderRef}
-          type="file"
-          multiple
-          webkitdirectory=""
-          className="hidden"
-          onChange={(e) => e.target.files && startUpload(e.target.files)}
-        />
-      </motion.div>
+      {sourceTab === "github" ? (
+        <form
+          onSubmit={handleGithubImport}
+          className="rounded-[24px] border border-[#b4b4b4]/50 bg-[#000000]/60 p-6 space-y-4"
+        >
+          <div className="flex items-center gap-2.5 text-[#eeeeee]">
+            <GitBranch className="w-5 h-5 text-[#eeeeee]" />
+            <div>
+              <h3 className="text-base font-semibold">Paste GitHub Repository URL &amp; Run</h3>
+              <p className="text-xs text-[#7b7b7b]">
+                Clones any public GitHub repository, detects Python / Node.js / Next.js / Static files, installs dependencies, and starts it automatically.
+              </p>
+            </div>
+          </div>
 
-      {(uploading || status || error) && (
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+            <div className="md:col-span-9">
+              <label className="block text-[11px] uppercase tracking-wider text-[#7b7b7b] mb-1.5">
+                GitHub URL
+              </label>
+              <input
+                type="text"
+                required
+                value={githubUrl}
+                onChange={(e) => setGithubUrl(e.target.value)}
+                placeholder="https://github.com/username/repo (or owner/repo)"
+                className="w-full px-4 py-3 rounded-[14px] bg-[#191919] border border-[#606060] text-sm text-[#eeeeee] placeholder-[#7b7b7b] focus:outline-none focus:border-[#eeeeee]"
+              />
+            </div>
+            <div className="md:col-span-3">
+              <label className="block text-[11px] uppercase tracking-wider text-[#7b7b7b] mb-1.5">
+                Branch (Optional)
+              </label>
+              <input
+                type="text"
+                value={githubBranch}
+                onChange={(e) => setGithubBranch(e.target.value)}
+                placeholder="default (main)"
+                className="w-full px-4 py-3 rounded-[14px] bg-[#191919] border border-[#606060] text-sm text-[#eeeeee] placeholder-[#7b7b7b] focus:outline-none focus:border-[#eeeeee]"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <span className="text-xs text-[#7b7b7b]">
+              Supports <code className="text-[#b4b4b4]">https://github.com/owner/repo</code>,{" "}
+              <code className="text-[#b4b4b4]">/tree/branch</code> links, and <code className="text-[#b4b4b4]">owner/repo</code>.
+            </span>
+            <button
+              type="submit"
+              disabled={cloning || !githubUrl.trim()}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-[#eeeeee] hover:bg-[#ffffff] text-[#050505] text-sm font-medium transition-colors disabled:opacity-50"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              {cloning ? "Cloning & Starting..." : autoDeploy ? "Clone & Run Now" : "Clone Repository"}
+            </button>
+          </div>
+        </form>
+      ) : (
+        <motion.div
+          whileHover={{ scale: 1.003 }}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragging(false);
+            if (e.dataTransfer.files.length) startUpload(e.dataTransfer.files);
+          }}
+          className={`rounded-[24px] border border-dashed p-10 text-center transition ${
+            dragging ? "border-[#eeeeee] bg-[#303030]" : "border-[#b4b4b4]/60 bg-[#000000]/50"
+          }`}
+        >
+          <UploadCloud className="w-10 h-10 mx-auto text-[#eeeeee] mb-3" />
+          <p className="text-base font-semibold text-[#eeeeee]">
+            Drag &amp; drop ZIP, TAR.GZ, single files, or complete folders
+          </p>
+          <p className="text-xs text-[#7b7b7b] mt-1">
+            Supports Python, Node.js, Next.js, React, Vite, Express, Flask, FastAPI, Django, PHP, Go, Ruby, Java &amp; Static HTML
+          </p>
+          <div className="flex justify-center gap-3 mt-5">
+            <button
+              type="button"
+              onClick={() => fileRef.current?.click()}
+              className="px-4 py-2 rounded-full bg-[#eeeeee] hover:bg-[#ffffff] text-sm font-medium text-[#050505]"
+            >
+              Browse Files / Archive
+            </button>
+            <button
+              type="button"
+              onClick={() => folderRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#303030] hover:bg-[#3f3f3f] border border-[#b4b4b4]/40 text-sm text-[#eeeeee]"
+            >
+              <FolderUp className="w-4 h-4" /> Upload Folder
+            </button>
+          </div>
+          <input ref={fileRef} type="file" multiple className="hidden" onChange={(e) => e.target.files && startUpload(e.target.files)} />
+          <input
+            ref={folderRef}
+            type="file"
+            multiple
+            webkitdirectory=""
+            className="hidden"
+            onChange={(e) => e.target.files && startUpload(e.target.files)}
+          />
+        </motion.div>
+      )}
+
+      {(uploading || cloning || status || error) && (
         <div className="p-4 rounded-[16px] bg-[#000000] border border-[#606060] space-y-2">
           <div className="flex justify-between text-xs text-[#eeeeee]">
             <span className={error ? "text-rose-400" : "text-[#eeeeee]"}>{error ? `Error: ${error}` : status}</span>
@@ -329,7 +482,7 @@ export default function UploadDropzone() {
                 <XCircle className="w-3.5 h-3.5" /> Cancel
               </button>
             )}
-            {!uploading && lastFilesRef.current && (
+            {!uploading && !cloning && sourceTab === "files" && lastFilesRef.current && (
               <button
                 onClick={() => lastFilesRef.current && startUpload(lastFilesRef.current)}
                 className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[#eeeeee] text-[#050505] text-xs font-medium"
