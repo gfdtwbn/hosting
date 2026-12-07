@@ -1,0 +1,13 @@
+.git
+.env
+.venv
+data
+tools
+bin
+__pycache__
+*.pyc
+.DS_Store
+frontend/node_modules
+frontend/.next
+backend/__pycache__
+backend/**/__pycache__

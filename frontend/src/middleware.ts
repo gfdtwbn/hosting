@@ -9,7 +9,8 @@ export function middleware(req: NextRequest) {
     pathname.startsWith("/_next") ||
     pathname.startsWith("/api/") ||
     pathname.startsWith("/site/") ||
-    pathname.startsWith("/preview/")
+    pathname.startsWith("/preview/") ||
+    pathname.startsWith("/gallery/")
   ) {
     return NextResponse.next();
   }
@@ -17,7 +18,15 @@ export function middleware(req: NextRequest) {
   const hostHeader = (req.headers.get("host") || "").toLowerCase();
   const hostNoPort = hostHeader.split(":", 1)[0].trim();
   const isIp = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostNoPort);
-  if (!hostNoPort || isIp || PRIMARY_HOSTS.has(hostNoPort) || hostNoPort.endsWith(".trycloudflare.com")) {
+  const primaryEnv = (process.env.RAILWAY_PUBLIC_DOMAIN || process.env.AUTOHOST_PRIMARY_HOST || "").toLowerCase().trim();
+  const isPlatformHost =
+    PRIMARY_HOSTS.has(hostNoPort) ||
+    (primaryEnv && hostNoPort === primaryEnv) ||
+    hostNoPort.endsWith(".up.railway.app") ||
+    hostNoPort.endsWith(".railway.app") ||
+    hostNoPort.endsWith(".trycloudflare.com");
+
+  if (!hostNoPort || isIp || isPlatformHost) {
     return NextResponse.next();
   }
 
